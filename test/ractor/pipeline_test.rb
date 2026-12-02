@@ -7,6 +7,33 @@ require "test_helper"
 # returns early from it).
 def busy_wait(n) = (i = 0; i += 1 while i < n; i)
 
+class TrackedPipelineSource < Ractor::Pipeline::Source
+  attr_reader :spawned_workers
+
+  def initialize(source, **options)
+    super
+    @spawned_workers = []
+  end
+
+  private
+
+  def spawn_worker(ctrl, node, index)
+    worker = super
+    @spawned_workers << worker
+    worker
+  end
+end
+
+class PartiallyFailingPipelineSource < TrackedPipelineSource
+  private
+
+  def spawn_worker(ctrl, node, index)
+    raise "worker startup failed" if @spawned_workers.any?
+
+    super
+  end
+end
+
 class Ractor::PipelineTest < Test::Unit::TestCase
   include Ractor::Pipeline
 
@@ -197,9 +224,29 @@ class Ractor::PipelineTest < Test::Unit::TestCase
   test "source exception is re-raised at the terminal operation" do
     src = Object.new
     def src.each = raise IOError, "broken source"
+    stream = TrackedPipelineSource.new(src).pipe(lanes: 2){ it }
     assert_raise(IOError) do
-      stream(src).pipe{ it }.to_a
+      stream.to_a
     end
+    assert_equal 2, stream.spawned_workers.size
+    assert_equal stream.spawned_workers.size, stream.spawned_workers.count { |worker| worker.join }
+  end
+
+  test "terminal callback exceptions clean up feeder and workers" do
+    stream = TrackedPipelineSource.new(1..10).pipe(lanes: 2){ it }
+    assert_raise(RuntimeError) do
+      stream.each { raise "terminal failed" }
+    end
+    assert_equal 2, stream.spawned_workers.size
+    assert_equal stream.spawned_workers.size, stream.spawned_workers.count { |worker| worker.join }
+  end
+
+  test "partial worker startup failure cleans up workers already created" do
+    source = PartiallyFailingPipelineSource.new([1]).pipe(lanes: 2){ it }
+    error = assert_raise(RuntimeError) { source.to_a }
+    assert_equal "worker startup failed", error.message
+    assert_equal 1, source.spawned_workers.size
+    assert_equal source.spawned_workers.size, source.spawned_workers.count { |worker| worker.join }
   end
 
   test "capturing a non-shareable value raises at construction time" do

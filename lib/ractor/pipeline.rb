@@ -233,61 +233,63 @@ class Ractor
         out_port = Ractor::Port.new
         feed_port = Ractor::Port.new
         ctrl = Ractor::Port.new
+        workers = []
+        feeder = nil
 
-        # spawn workers (they wait for [:init]) and collect their ports
-        nodes.each do |node|
-          node.lanes.times do |i|
-            Ractor.new(ctrl, node.job, node.kind, name: "pipeline/#{node.kind}[#{i}]") do |ctrl, job, kind|
-              Ractor::Pipeline.worker_loop(ctrl, job, kind)
+        begin
+          # Spawn and register each worker before waiting for the next one.
+          # This keeps partial startup failures within our ownership boundary.
+          nodes.each do |node|
+            node.ports = []
+            node.lanes.times do |i|
+              worker = spawn_worker(ctrl, node, i)
+              workers << worker
+              node.ports << ctrl.receive
             end
           end
-          node.ports = node.lanes.times.map { ctrl.receive }
-        end
-        all_ports = nodes.flat_map(&:ports)
+          # wire up
+          group_for = ->(dest) do
+            dest == :out ? [[out_port], false] : [dest.ports, dest.lanes > 1]
+          end
+          nodes.each do |node|
+            groups = node.downs.map(&group_for)
+            ups = if node.lanes > 1
+                    node.producers.empty? ? [feed_port] : node.producers.flat_map(&:ports)
+                  else
+                    []
+                  end
+            npro = node.producers.empty? ? 1 : node.producers.sum(&:lanes)
+            node.ports.each { |port| port << [:init, groups, ups, npro, @batch] }
+          end
+          head_groups = heads.map(&group_for)
 
-        # wire up
-        group_for = ->(dest) do
-          dest == :out ? [[out_port], false] : [dest.ports, dest.lanes > 1]
-        end
-        nodes.each do |node|
-          groups = node.downs.map(&group_for)
-          ups = if node.lanes > 1
-                  node.producers.empty? ? [feed_port] : node.producers.flat_map(&:ports)
-                else
-                  []
-                end
-          npro = node.producers.empty? ? 1 : node.producers.sum(&:lanes)
-          node.ports.each { |port| port << [:init, groups, ups, npro, @batch] }
-        end
-        head_groups = heads.map(&group_for)
+          feeder = Thread.new { feed(feed_port, head_groups) }
 
-        feeder = Thread.new { feed(feed_port, head_groups) }
-
-        eos = 0
-        early = catch(STOP) do
-          loop do
-            msg = out_port.receive
-            case msg[0]
-            when :data
-              msg[1].each { |obj| yield obj }
-            when :eos
-              eos += 1
-              break if eos == n_out
-            when :failure
-              shutdown(feeder, out_port, all_ports)
-              raise msg[1]
+          eos = 0
+          catch(STOP) do
+            loop do
+              msg = out_port.receive
+              case msg[0]
+              when :data
+                msg[1].each { |obj| yield obj }
+              when :eos
+                eos += 1
+                break if eos == n_out
+              when :failure
+                raise msg[1]
+              end
             end
           end
-          false
-        end
-
-        if early
-          shutdown(feeder, out_port, all_ports)
-        else
-          feeder.join
-          out_port.close
+        ensure
+          cleanup(feeder, out_port, feed_port, ctrl, workers, nodes.flat_map(&:ports))
         end
         nil
+      end
+
+      def spawn_worker(ctrl, node, index)
+        Ractor.new(ctrl, node.job, node.kind, name: "pipeline/#{node.kind}[#{index}]") do |ctrl, job, kind|
+          Ractor::Pipeline.worker_loop(ctrl, job, kind)
+        end
       end
 
       # Feed the source, batching elements. Pull destinations receive a
@@ -340,13 +342,26 @@ class Ractor
         end
       end
 
-      # Cancel: wake every worker (they may be idle or waiting for demand)
-      # and close out_port so in-flight sends fail and cascade upstream.
-      def shutdown(feeder, out_port, all_ports)
-        feeder.kill
-        feeder.join
-        all_ports.each { |port| port << [:cancel] rescue nil }
+      # Ensure exceptions from setup, source iteration, or the terminal
+      # callback cannot leave a feeder thread or worker Ractors behind.
+      def cleanup(feeder, out_port, feed_port, ctrl, workers, all_ports)
+        feeder&.kill
+        feeder&.join
+        feed_port.close
+        ctrl.close
+        all_ports.compact.each do |port|
+          # A partially started worker may still be waiting for its initial
+          # wiring message. Complete the handshake so it can observe cancel.
+          port << [:init, [], [], 0, @batch] rescue nil
+          port << [:cancel] rescue nil
+        end
         out_port.close
+        workers.each do |worker|
+          worker.join
+        rescue Ractor::Error
+          # Preserve the exception that caused cleanup; join still waits when
+          # the worker terminated with an exception.
+        end
       end
     end
 
