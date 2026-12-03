@@ -116,6 +116,31 @@ not round-robin. Completion order is not preserved (see
 stream(rows).pipe(lanes: 8){ expensive(it) }
 ```
 
+Stages can also own state for their lifetime and route an element to a chosen
+lane. `worker_setup` runs once inside each lane before it reports ready and
+returns that lane's state; the stage block receives the state as its second
+argument. `worker_teardown` runs inside the owning lane on exit. These callbacks
+must be shareable. A `route` callback receives each element and must return a
+lane index in `0...lanes`. Routed stages still use per-lane demand tokens, so a
+busy target applies backpressure instead of accumulating an unbounded routed
+mailbox.
+
+```ruby
+setup = Ractor.shareable_proc { |worker_index| [worker_index, 0] }
+teardown = Ractor.shareable_proc { |state| state.clear }
+route = Ractor.shareable_proc { |record| record[0] % 4 }
+
+stream(records).pipe(
+  lanes: 4, worker_setup: setup, worker_teardown: teardown, route:
+) do |record, state|
+  state[1] += record[1]
+end
+```
+
+For a single upstream producer, routed elements sent to the same lane retain
+that producer's order. Multiple upstream producers have no shared global
+ordering guarantee.
+
 Consecutive stages form a pipeline and run concurrently — while stage 2
 processes element k, stage 1 processes element k+1:
 

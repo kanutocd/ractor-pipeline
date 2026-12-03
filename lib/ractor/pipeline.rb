@@ -59,7 +59,7 @@ require_relative "pipeline/version"
 #
 # Message protocol (one input Port per worker; messages are tagged):
 #   [:init, groups, ups, n_producers, batch_size]
-#            groups: [[ports, pull?], ...] one per fan-out destination
+#            groups: [[ports, pull?, route, lanes], ...] per destination
 #   [:data, batch, from]   # from: replenish target on pull links, else nil
 #   [:ready, port]         # demand token (pull links only)
 #   [:eos]                 # counted per upstream producer
@@ -67,7 +67,13 @@ require_relative "pipeline/version"
 #   [:cancel]
 class Ractor
   module Pipeline
-    class Error < StandardError; end
+    class Error < StandardError
+      def secondary_errors = @secondary_errors || [].freeze
+
+      def add_secondary_error(error)
+        (@secondary_errors ||= []) << error
+      end
+    end
 
     # Raised in a stage block to drop the current element:
     #
@@ -86,26 +92,29 @@ class Ractor
     STOP = Object.new # throw tag for early termination (caller Ractor only)
     private_constant :STOP
 
-    Stage = Struct.new(:kind, :lanes, :job, :branches)
+    Stage = Struct.new(:kind, :lanes, :job, :branches, :worker_setup, :worker_teardown, :route)
 
     # Common stage-building vocabulary for Source and Branch.
     module Stages
       def stages = @stages ||= []
 
       # Apply the block to each element and send the return value downstream.
-      def pipe(lanes: 1, &block)
-        add_stage(:pipe, lanes, block)
+      # `worker_setup` creates one state object in each lane Ractor, which is
+      # passed as the stage block's second argument. `worker_teardown` closes
+      # that state in its owner. `route` selects an input lane by index.
+      def pipe(lanes: 1, worker_setup: nil, worker_teardown: nil, route: nil, &block)
+        add_stage(:pipe, lanes, block, worker_setup:, worker_teardown:, route:)
       end
 
       # Send the element itself downstream iff the block returns truthy.
-      def filter_pipe(lanes: 1, &block)
-        add_stage(:filter_pipe, lanes, block)
+      def filter_pipe(lanes: 1, worker_setup: nil, worker_teardown: nil, route: nil, &block)
+        add_stage(:filter_pipe, lanes, block, worker_setup:, worker_teardown:, route:)
       end
 
       # The block returns an each-able object; each of its elements is sent
       # downstream (1 input -> N outputs).
-      def flat_pipe(lanes: 1, &block)
-        add_stage(:flat_pipe, lanes, block)
+      def flat_pipe(lanes: 1, worker_setup: nil, worker_teardown: nil, route: nil, &block)
+        add_stage(:flat_pipe, lanes, block, worker_setup:, worker_teardown:, route:)
       end
 
       # Broadcast each element to every branch. Branch outputs are merged
@@ -124,14 +133,18 @@ class Ractor
         self
       end
 
-      private def add_stage(kind, lanes, block)
+      private def add_stage(kind, lanes, block, worker_setup:, worker_teardown:, route:)
         raise ArgumentError, "no block given" unless block
         raise ArgumentError, "lanes: must be an Integer >= 1" unless Integer === lanes && lanes >= 1
 
         # Isolate the block here so that capturing outer variables fails
         # early, at DSL construction time.
         job = Ractor.shareable_proc(&block)
-        stages << Stage.new(kind, lanes, job)
+        setup = Ractor.shareable_proc(&worker_setup) if worker_setup
+        teardown = Ractor.shareable_proc(&worker_teardown) if worker_teardown
+        router = Ractor.shareable_proc(&route) if route
+        raise ArgumentError, "worker_teardown: requires worker_setup:" if teardown && !setup
+        stages << Stage.new(kind, lanes, job, nil, setup, teardown, router)
         self
       end
     end
@@ -205,7 +218,8 @@ class Ractor
       # A concrete stage placement in the wiring graph. downs holds the
       # fan-out destinations (Node or :out); producers the upstream Nodes
       # (empty = fed by the source feeder).
-      Node = Struct.new(:kind, :lanes, :job, :downs, :producers, :ports)
+      Node = Struct.new(:kind, :lanes, :job, :downs, :producers, :ports,
+                        :worker_setup, :worker_teardown, :route)
 
       # Builds Nodes for a stage list, from downstream to upstream.
       # Returns the head destinations (what the previous producer feeds).
@@ -214,7 +228,8 @@ class Ractor
           if st.kind == :tee
             st.branches.flat_map { |br_stages| plan(br_stages, dwn, nodes) }
           else
-            node = Node.new(st.kind, st.lanes, st.job, dwn, [])
+            node = Node.new(st.kind, st.lanes, st.job, dwn, [], nil,
+                            st.worker_setup, st.worker_teardown, st.route)
             nodes << node
             [node]
           end
@@ -235,6 +250,7 @@ class Ractor
         ctrl = Ractor::Port.new
         workers = []
         feeder = nil
+        primary_error = nil
 
         begin
           # Spawn and register each worker before waiting for the next one.
@@ -244,12 +260,16 @@ class Ractor
             node.lanes.times do |i|
               worker = spawn_worker(ctrl, node, i)
               workers << worker
-              node.ports << ctrl.receive
+              response = ctrl.receive
+              if response[0] == :worker_failed
+                raise WorkerStartupError.new(response[1], response[2], response[3], response[4])
+              end
+              node.ports << response[1]
             end
           end
           # wire up
           group_for = ->(dest) do
-            dest == :out ? [[out_port], false] : [dest.ports, dest.lanes > 1]
+          dest == :out ? [[out_port], false, nil, 1] : [dest.ports, dest.lanes > 1, dest.route, dest.lanes]
           end
           nodes.each do |node|
             groups = node.downs.map(&group_for)
@@ -280,15 +300,37 @@ class Ractor
               end
             end
           end
+        rescue Exception => e # rubocop:disable Lint/RescueException
+          primary_error = e
+          raise
         ensure
-          cleanup(feeder, out_port, feed_port, ctrl, workers, nodes.flat_map(&:ports))
+          cleanup_errors = cleanup(feeder, out_port, feed_port, ctrl, workers, nodes.flat_map(&:ports))
+          if cleanup_errors.any?
+            cleanup_errors.reject! do |error|
+              primary_error.is_a?(WorkerCleanupError) && error.is_a?(WorkerCleanupError) &&
+                primary_error.worker_index == error.worker_index
+            end if primary_error
+            if primary_error
+              cleanup_errors.each do |error|
+                if primary_error.respond_to?(:add_secondary_error)
+                  primary_error.add_secondary_error(error)
+                else
+                  (primary_error.instance_variable_get(:@secondary_errors) ||
+                    primary_error.instance_variable_set(:@secondary_errors, [])).push(error)
+                end
+              end
+            else
+              raise cleanup_errors.first
+            end
+          end
         end
         nil
       end
 
       def spawn_worker(ctrl, node, index)
-        Ractor.new(ctrl, node.job, node.kind, name: "pipeline/#{node.kind}[#{index}]") do |ctrl, job, kind|
-          Ractor::Pipeline.worker_loop(ctrl, job, kind)
+        Ractor.new(ctrl, node.job, node.kind, node.worker_setup, node.worker_teardown,
+                   index, name: "pipeline/#{node.kind}[#{index}]") do |ctrl, job, kind, setup, teardown, worker_index|
+          Ractor::Pipeline.worker_loop(ctrl, job, kind, setup, teardown, worker_index)
         end
       end
 
@@ -298,12 +340,12 @@ class Ractor
       def feed(feed_port, head_groups)
         tokens = Pipeline.token_pools(head_groups)
         port_group = {}
-        head_groups.each_with_index do |(ports, pull), gi|
+        head_groups.each_with_index do |(ports, pull, _route, _lanes), gi|
           ports.each { |port| port_group[port] = gi } if pull
         end
 
-        fill = lambda do |gi|
-          until (port = tokens[gi].take)
+        fill = lambda do |gi, target = nil|
+          until (port = tokens[gi].take(target))
             msg = feed_port.receive
             case msg[0]
             when :ready then tokens[port_group[msg[1]]].add(msg[1])
@@ -313,8 +355,15 @@ class Ractor
           port
         end
         emit = lambda do |buf|
-          head_groups.each_with_index do |(ports, pull), gi|
-            if pull
+          head_groups.each_with_index do |(ports, pull, route, lanes), gi|
+            if route
+              batches = Hash.new { |hash, lane| hash[lane] = [] }
+              buf.each { |obj| batches[Pipeline.lane_for(route, obj, lanes)] << obj }
+              batches.each do |lane, batch|
+                port = pull ? fill.call(gi, ports[lane]) : ports[lane]
+                port << [:data, batch, pull ? feed_port : nil]
+              end
+            elsif pull
               fill.call(gi) << [:data, buf, feed_port]
             else
               ports.first << [:data, buf, nil]
@@ -338,7 +387,7 @@ class Ractor
           rescue Exception => e
             head_groups.first.first.first << [:failure, e] rescue nil
           end
-          head_groups.each { |ports, _| ports.each { |port| port << [:eos] rescue nil } }
+          head_groups.each { |ports, *_details| ports.each { |port| port << [:eos] rescue nil } }
         end
       end
 
@@ -348,7 +397,6 @@ class Ractor
         feeder&.kill
         feeder&.join
         feed_port.close
-        ctrl.close
         all_ports.compact.each do |port|
           # A partially started worker may still be waiting for its initial
           # wiring message. Complete the handshake so it can observe cancel.
@@ -356,12 +404,27 @@ class Ractor
           port << [:cancel] rescue nil
         end
         out_port.close
+        worker_errors = []
         workers.each do |worker|
           worker.join
-        rescue Ractor::Error
+        rescue Ractor::Error => e
           # Preserve the exception that caused cleanup; join still waits when
           # the worker terminated with an exception.
+          worker_errors << e
         end
+        exits = 0
+        until exits == workers.size
+          message = ctrl.receive
+          next unless message[0] == :worker_exited
+
+          exits += 1
+          next unless message[2]
+
+          worker_index, original_class, error_message, backtrace = message[1], *message[2]
+          worker_errors << WorkerCleanupError.new(worker_index, original_class, error_message, backtrace)
+        end
+        ctrl.close
+        worker_errors
       end
     end
 
@@ -380,7 +443,14 @@ class Ractor
         @counts[port] += 1
       end
 
-      def take
+      def take(target = nil)
+        if target
+          return unless @counts[target].positive?
+
+          @counts[target] -= 1
+          return target
+        end
+
         @order.size.times do
           port = @order.shift
           @order.push(port)
@@ -390,16 +460,51 @@ class Ractor
       end
     end
 
+    class WorkerStartupError < Error
+      attr_reader :worker_index, :original_class, :original_backtrace
+
+      def initialize(worker_index, original_class, message, backtrace)
+        @worker_index = worker_index
+        @original_class = original_class
+        @original_backtrace = backtrace
+        super("worker #{worker_index} setup failed with #{original_class}: #{message}")
+      end
+    end
+
+    class WorkerCleanupError < Error
+      attr_reader :worker_index, :original_class, :original_message, :original_backtrace
+
+      def initialize(worker_index, original_class, message, backtrace)
+        @worker_index = worker_index
+        @original_class = original_class
+        @original_message = message
+        @original_backtrace = backtrace
+        super("worker #{worker_index} cleanup failed with #{original_class}: #{message}")
+      end
+    end
+
     class << self
       def token_pools(groups)
         groups.map { TokenPool.new }
       end
 
+      def lane_for(route, object, lanes)
+        lane = route.call(object)
+        return lane if Integer === lane && lane >= 0 && lane < lanes
+
+        raise ArgumentError, "route must return an Integer in 0...#{lanes}"
+      end
+
       # The main loop of a stage worker. Stateless between streams except
       # for the demand bookkeeping of its (per-run) wiring.
-      def worker_loop(ctrl, job, kind)
+      def worker_loop(ctrl, job, kind, setup = nil, teardown = nil, worker_index = nil)
+        setup_complete = false
+        cleanup_error = nil
+        worker_state = setup.call(worker_index) if setup
+        setup_complete = true if setup
         in_port = Ractor::Port.new
-        ctrl << in_port
+        ctrl << [:worker_ready, in_port]
+        startup_complete = true
 
         # wait for [:init]; queue anything that arrives earlier
         early = []
@@ -412,15 +517,31 @@ class Ractor
 
         tokens = Pipeline.token_pools(groups) # demand tokens, per pull group
         pending = groups.map { [] }           # batches waiting for a token
+        deferred = []
         port_group = {}
-        groups.each_with_index do |(ports, pull), gi|
+        groups.each_with_index do |(ports, pull, _route, _lanes), gi|
           ports.each { |port| port_group[port] = gi } if pull
         end
         eos = 0
 
         dispatch = lambda do |batch|
-          groups.each_with_index do |(ports, pull), gi|
-            if !pull
+          groups.each_with_index do |(ports, pull, route, lanes), gi|
+            if route
+              routed_batches = Hash.new { |hash, lane| hash[lane] = [] }
+              batch.each { |obj| routed_batches[Pipeline.lane_for(route, obj, lanes)] << obj }
+              routed_batches.each do |lane, routed_batch|
+                port = ports[lane]
+                while pull && !tokens[gi].take(port)
+                  message = in_port.receive
+                  case message[0]
+                  when :ready then tokens[port_group[message[1]]].add(message[1])
+                  when :cancel then throw :cancelled
+                  else deferred << message
+                  end
+                end
+                port << [:data, routed_batch, pull ? in_port : nil]
+              end
+            elsif !pull
               ports.first << [:data, batch, nil]
             elsif (port = tokens[gi].take)
               port << [:data, batch, in_port]
@@ -438,14 +559,14 @@ class Ractor
               when :pipe
                 out = []
                 m[1].each do |obj|
-                  out << job.call(obj)
+                out << invoke(job, obj, worker_state, setup)
                 rescue SKIP
                 end
                 dispatch.call(out) unless out.empty?
               when :filter_pipe
                 out = m[1].select do |obj|
                   begin
-                    job.call(obj)
+                  invoke(job, obj, worker_state, setup)
                   rescue SKIP
                     false
                   end
@@ -454,7 +575,7 @@ class Ractor
               when :flat_pipe
                 out = []
                 m[1].each do |obj|
-                  job.call(obj).each { |o| out << o }
+                invoke(job, obj, worker_state, setup).each { |o| out << o }
                 rescue SKIP
                 end
                 out.each_slice(batch_size) { |slice| dispatch.call(slice) }
@@ -484,13 +605,49 @@ class Ractor
         catch(:cancelled) do
           ups.each { |up| CREDIT.times { up << [:ready, in_port] rescue nil } }
           early.each { |m| handle.call(m) }
-          handle.call(in_port.receive) until eos == n_producers
+          until eos == n_producers
+            handle.call(deferred.empty? ? in_port.receive : deferred.shift)
+          end
           # all producers finished: drain buffered batches, then EOS
-          handle.call(in_port.receive) until pending.all?(&:empty?)
-          groups.each { |ports, _| ports.each { |port| port << [:eos] rescue nil } }
+          until pending.all?(&:empty?)
+            handle.call(deferred.empty? ? in_port.receive : deferred.shift)
+          end
+          cleanup_error = close_worker_state(teardown, worker_state, setup_complete, worker_index, groups)
+          setup_complete = false
+          groups.each { |ports, _| ports.each { |port| port << [:eos] rescue nil } } unless cleanup_error
         end
       rescue Ractor::ClosedError
         # a consumer is gone: the stream was cancelled (SIGPIPE-style)
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        ctrl << [:worker_failed, worker_index, e.class.name || e.class.to_s, e.message, e.backtrace] unless startup_complete
+        raise if startup_complete
+      ensure
+        begin
+          if setup_complete
+            cleanup_error = close_worker_state(teardown, worker_state, setup_complete, worker_index, groups)
+          end
+          ctrl << [:worker_exited, worker_index,
+          cleanup_error && [cleanup_error.original_class, cleanup_error.original_message, cleanup_error.original_backtrace]]
+        rescue Ractor::ClosedError
+          nil
+        end
+      end
+
+      def close_worker_state(teardown, worker_state, setup_complete, worker_index, groups)
+        return unless teardown && setup_complete
+
+        teardown.call(worker_state)
+        nil
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        failure = WorkerCleanupError.new(worker_index, e.class.name || e.class.to_s, e.message, e.backtrace)
+        groups&.each do |ports, _pull|
+          ports.each { |port| port << [:failure, failure] rescue nil }
+        end
+        failure
+      end
+
+      def invoke(job, object, worker_state, setup)
+        setup ? job.call(object, worker_state) : job.call(object)
       end
     end
 
@@ -503,9 +660,9 @@ class Ractor
     def stream1(obj) = Source.new([obj])
 
     # Source-less fragments for tee branches.
-    def pipe(lanes: 1, &block) = Branch.new.pipe(lanes:, &block)
-    def filter_pipe(lanes: 1, &block) = Branch.new.filter_pipe(lanes:, &block)
-    def flat_pipe(lanes: 1, &block) = Branch.new.flat_pipe(lanes:, &block)
+    def pipe(lanes: 1, route: nil, &block) = Branch.new.pipe(lanes:, route:, &block)
+    def filter_pipe(lanes: 1, route: nil, &block) = Branch.new.filter_pipe(lanes:, route:, &block)
+    def flat_pipe(lanes: 1, route: nil, &block) = Branch.new.flat_pipe(lanes:, route:, &block)
 
     module_function :stream, :stream1, :pipe, :filter_pipe, :flat_pipe
   end

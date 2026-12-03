@@ -79,6 +79,116 @@ class Ractor::PipelineTest < Test::Unit::TestCase
     assert_equal((1..100).map{ it * 2 }, result.sort)
   end
 
+  test "routed stage keeps each partition on its selected lane in order" do
+    route = Ractor.shareable_proc { |record| record[0] }
+    setup = Ractor.shareable_proc { |worker_index| worker_index }
+    records = 60.times.map { |sequence| [sequence % 3, sequence] }
+    result = stream(records, batch: 5).
+               pipe(lanes: 3, route:, worker_setup: setup) do |record, worker_index|
+                 [record[0], record[1], worker_index]
+               end.to_a
+
+    assert result.all? { |key, _sequence, worker_index| key == worker_index }
+    result.group_by(&:first).each do |key, rows|
+      assert_equal records.select { |record| record[0] == key }.map(&:last), rows.map { |row| row[1] }
+    end
+  end
+
+  test "an upstream lane can route results to a selected downstream lane" do
+    route = Ractor.shareable_proc { |record| record[0] }
+    setup = Ractor.shareable_proc { |worker_index| worker_index }
+    result = stream(0...80).
+               pipe(lanes: 2) { |value| [value % 3, value] }.
+               pipe(lanes: 3, route:, worker_setup: setup) do |record, worker_index|
+                 [record[0], record[1], worker_index]
+               end.to_a
+
+    assert_equal 80, result.size
+    assert result.all? { |key, _value, worker_index| key == worker_index }
+  end
+
+  test "routed head stage waits for the selected lane's demand" do
+    source = Object.new
+    class << source
+      attr_reader :reads
+
+      def each
+        @reads = 0
+        loop { yield (@reads += 1) }
+      end
+    end
+    route = Ractor.shareable_proc { |_value| 0 }
+    feed_probe = FEED_PROBE
+    stream(source).pipe(lanes: 3, route:) do |value|
+      feed_probe << 1
+      busy_wait(20_000)
+      value
+    end.first(3)
+    sleep 0.2
+    feed_probe << :end_marker
+    started = 0
+    started += 1 until feed_probe.receive == :end_marker
+
+    assert_operator source.reads, :<=, started + Ractor::Pipeline::CREDIT
+  end
+
+  LIFECYCLE_EVENTS = Ractor::Port.new
+
+  test "worker setup state is local, reused, and torn down in each lane" do
+    events = LIFECYCLE_EVENTS
+    setup = Ractor.shareable_proc do |worker_index|
+      state = [worker_index, Ractor.current.object_id]
+      events << [:setup, *state]
+      state
+    end
+    teardown = Ractor.shareable_proc do |state|
+      events << [:teardown, state[0], state[1], Ractor.current.object_id]
+    end
+    job = Ractor.shareable_proc do |value, state|
+      events << [:work, value, state[0], state[1], Ractor.current.object_id]
+      [value, state[0], state[1]]
+    end
+
+    result = stream(1..40).pipe(lanes: 4, worker_setup: setup, worker_teardown: teardown, &job).to_a
+    events_seen = []
+    until events_seen.count { |event| event[0] == :teardown } == 4
+      events_seen << events.receive
+    end
+    setup_events = events_seen.select { |event| event[0] == :setup }
+    work_events = events_seen.select { |event| event[0] == :work }
+    teardown_events = events_seen.select { |event| event[0] == :teardown }
+
+    assert_equal 4, setup_events.size
+    assert_equal 4, teardown_events.size
+    assert_equal 40, work_events.size
+    assert work_events.all? { |event| event[3] == event[4] }
+    assert teardown_events.all? { |event| event[2] == event[3] }
+    assert_equal 4, result.map { |row| row[1] }.uniq.size
+  end
+
+  test "worker setup failure is reported instead of hanging startup" do
+    setup = Ractor.shareable_proc do |worker_index|
+      raise "setup failed for lane #{worker_index}" if worker_index == 1
+
+      worker_index
+    end
+    error = assert_raise(Ractor::Pipeline::WorkerStartupError) do
+      stream([1]).pipe(lanes: 3, worker_setup: setup) { |value, state| [value, state] }.to_a
+    end
+    assert_equal 1, error.worker_index
+    assert_match "setup failed for lane 1", error.message
+  end
+
+  test "worker teardown failure is delivered to the terminal" do
+    teardown = Ractor.shareable_proc { |_state| raise "teardown failed" }
+    error = assert_raise(Ractor::Pipeline::WorkerCleanupError) do
+      stream([1]).pipe(lanes: 1, worker_setup: Ractor.shareable_proc { :state },
+                       worker_teardown: teardown) { |value, _state| value }.to_a
+    end
+    assert_equal 0, error.worker_index
+    assert_match "teardown failed", error.message
+  end
+
   test "empty pipeline just forwards the source" do
     assert_equal [1, 2, 3], stream([1, 2, 3]).to_a
   end
@@ -144,11 +254,12 @@ class Ractor::PipelineTest < Test::Unit::TestCase
         loop { yield (@reads += 1) }
       end
     end
-    stream(src).pipe(lanes: 2){ FEED_PROBE << 1; busy_wait(20_000); it }.first(3)
+    feed_probe = FEED_PROBE
+    stream(src).pipe(lanes: 2) { feed_probe << 1; busy_wait(20_000); it }.first(3)
     sleep 0.2 # let cancelled workers finish their current element
-    FEED_PROBE << :end_marker
+    feed_probe << :end_marker
     processed = 0
-    processed += 1 until FEED_PROBE.receive == :end_marker
+    processed += 1 until feed_probe.receive == :end_marker
     assert_operator src.reads, :<=, processed + Ractor::Pipeline::CREDIT * 2
   end
 
@@ -166,11 +277,12 @@ class Ractor::PipelineTest < Test::Unit::TestCase
   DRAIN_PROBE = Ractor::Port.new
 
   test "join runs the pipeline for side effects and returns self" do
-    pl = stream(1..10).pipe(lanes: 2){ DRAIN_PROBE << it }
+    drain_probe = DRAIN_PROBE
+    pl = stream(1..10).pipe(lanes: 2) { drain_probe << it }
     assert_same pl, pl.join
-    DRAIN_PROBE << :end_marker
+    drain_probe << :end_marker
     seen = []
-    until (v = DRAIN_PROBE.receive) == :end_marker
+    until (v = drain_probe.receive) == :end_marker
       seen << v
     end
     assert_equal (1..10).to_a, seen.sort
@@ -192,14 +304,15 @@ class Ractor::PipelineTest < Test::Unit::TestCase
   PROBE = Ractor::Port.new
 
   test "cancellation stops workers without draining the backlog" do
+    probe = PROBE
     stream(1..20_000).
       pipe{ it }.                                    # fast stage builds up a backlog
-      pipe{ PROBE << it; busy_wait(30_000); it }.    # slow stage reports what it processed
+      pipe{ probe << it; busy_wait(30_000); it }.     # slow stage reports what it processed
       first(2)
     sleep 0.2 # without cancellation the slow stage would drain ~600 more elements here
-    PROBE << :end_marker
+    probe << :end_marker
     processed = 0
-    processed += 1 until PROBE.receive == :end_marker
+    processed += 1 until probe.receive == :end_marker
     assert_operator processed, :<, 100
   end
 
