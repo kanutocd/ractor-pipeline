@@ -360,7 +360,11 @@ class Ractor
               batches = Hash.new { |hash, lane| hash[lane] = [] }
               buf.each { |obj| batches[Pipeline.lane_for(route, obj, lanes)] << obj }
               batches.each do |lane, batch|
-                port = pull ? fill.call(gi, ports[lane]) : ports[lane]
+                port = if lane.nil?
+                         pull ? fill.call(gi) : ports.first
+                       else
+                         pull ? fill.call(gi, ports[lane]) : ports[lane]
+                       end
                 port << [:data, batch, pull ? feed_port : nil]
               end
             elsif pull
@@ -461,11 +465,12 @@ class Ractor
     end
 
     class WorkerStartupError < Error
-      attr_reader :worker_index, :original_class, :original_backtrace
+      attr_reader :worker_index, :original_class, :original_message, :original_backtrace
 
       def initialize(worker_index, original_class, message, backtrace)
         @worker_index = worker_index
         @original_class = original_class
+        @original_message = message
         @original_backtrace = backtrace
         super("worker #{worker_index} setup failed with #{original_class}: #{message}")
       end
@@ -490,6 +495,7 @@ class Ractor
 
       def lane_for(route, object, lanes)
         lane = route.call(object)
+        return if lane.nil?
         return lane if Integer === lane && lane >= 0 && lane < lanes
 
         raise ArgumentError, "route must return an Integer in 0...#{lanes}"
@@ -523,15 +529,14 @@ class Ractor
           ports.each { |port| port_group[port] = gi } if pull
         end
         eos = 0
-
         dispatch = lambda do |batch|
           groups.each_with_index do |(ports, pull, route, lanes), gi|
             if route
               routed_batches = Hash.new { |hash, lane| hash[lane] = [] }
               batch.each { |obj| routed_batches[Pipeline.lane_for(route, obj, lanes)] << obj }
               routed_batches.each do |lane, routed_batch|
-                port = ports[lane]
-                while pull && !tokens[gi].take(port)
+                port = lane && ports[lane]
+                while pull && !(port ? tokens[gi].take(port) : (port = tokens[gi].take))
                   message = in_port.receive
                   case message[0]
                   when :ready then tokens[port_group[message[1]]].add(message[1])
@@ -539,6 +544,7 @@ class Ractor
                   else deferred << message
                   end
                 end
+                port ||= ports.first if lane.nil?
                 port << [:data, routed_batch, pull ? in_port : nil]
               end
             elsif !pull
@@ -583,6 +589,9 @@ class Ractor
             rescue Ractor::ClosedError
               raise
             rescue Exception => e
+              # Preserve the exception class while exposing lane identity to
+              # callers that need to settle work assigned to this worker.
+              e.instance_variable_set(:@ractor_pipeline_worker_index, worker_index)
               groups.first.first.first << [:failure, e] rescue nil
             end
             (m[2] << [:ready, in_port] rescue nil) if m[2] # replenish credit

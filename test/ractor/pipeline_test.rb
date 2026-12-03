@@ -94,6 +94,15 @@ class Ractor::PipelineTest < Test::Unit::TestCase
     end
   end
 
+  test "routed stage keeps nil routes on demand scheduling" do
+    route = Ractor.shareable_proc { |record| record[0] }
+    records = [[0, :affine_a], [nil, :dynamic_a], [1, :affine_b], [nil, :dynamic_b]]
+    result = stream(records, batch: 1).
+               pipe(lanes: 2, route:) { |record| record }.to_a
+
+    assert_equal records.sort_by(&:last), result.sort_by(&:last)
+  end
+
   test "an upstream lane can route results to a selected downstream lane" do
     route = Ractor.shareable_proc { |record| record[0] }
     setup = Ractor.shareable_proc { |worker_index| worker_index }
@@ -187,6 +196,15 @@ class Ractor::PipelineTest < Test::Unit::TestCase
     end
     assert_equal 0, error.worker_index
     assert_match "teardown failed", error.message
+  end
+
+  test "worker execution failure retains lane identity and original exception" do
+    error = assert_raise(RuntimeError) do
+      stream([:failed]).pipe(lanes: 2) { |_value| raise "stage failed" }.to_a
+    end
+
+    assert_includes [0, 1], error.instance_variable_get(:@ractor_pipeline_worker_index)
+    assert_equal "stage failed", error.message
   end
 
   test "empty pipeline just forwards the source" do
